@@ -9,26 +9,45 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
+from statistics import fmean
 
 from openpyxl import load_workbook
 
-from simulation import BEGIN, END, ROOT, SCENARIOS, run_pair
+from simulation import BEGIN, EDGES, END, ROOT, SCENARIOS, SEEDS, run_group
 
 WORKERS = min(4, os.cpu_count() or 1)
-HEADERS = ("社会车总流量（辆/h）", "公交车流量（辆/h）", "随机种子（选填）")
-BATCH = ("Excel行号", *HEADERS[:2], "随机种子")
+HEADERS = ("社会车总流量（辆/h）", "公交车流量（辆/h）")
+BATCH = ("Excel行号", *HEADERS)
+SEED_LABEL = "、".join(map(str, SEEDS))
 WINDOW = ("采集开始(s)", "采集结束(s)")
-COMMON = (*BATCH, "公交道开放状态", *WINDOW)
+COMMON = ("公交道开放状态", *WINDOW)
 METRICS = ("车型", "观测车辆数(辆)", "平均速度(m/s)", "平均速度(km/h)", "车均在道时间(s)",
            "估算全长行驶时间(s)", "车均延误(s/辆)", "累计延误(s)")
+TRAVEL_METRICS = ("实际平均全程行驶时间(s)", *(f"{edge}平均行驶时间(s)" for edge in EDGES),
+                  "路口内部平均行驶时间(s)")
+EDGE_TIME = "实际平均行驶时间(s)"
 FILES = {
     "edges.csv": (*COMMON, "路段", *METRICS),
     "lanes.csv": (*COMMON, "车道", *METRICS),
     "demand.csv": (*COMMON, "车型", "计划发车数(辆)", "实际入网数(辆)", "结束时待入网数(辆)"),
+    "travel_times.csv": (*COMMON, "路线", "车型", "完程车辆数(辆)", *TRAVEL_METRICS),
+    "edge_travel_times.csv": (*COMMON, "路段", "车型", "完整通过车辆数(辆)", EDGE_TIME),
 }
-COMPARISON = (*BATCH, *WINDOW, "路段或车道", "车型", "不开放观测车辆数(辆)", "开放观测车辆数(辆)",
-              *(state + metric for metric in METRICS[3:7]
-                for state in ("不开放", "开放", "变化量（开放减不开放）")))
+
+
+def comparison_fields(location, count, metrics):
+    return (*WINDOW, location, "车型", "不开放" + count, "开放" + count,
+            *(state + metric for metric in metrics
+              for state in ("不开放", "开放", "变化量（开放减不开放）")),
+            "不开放有车种子数", "开放有车种子数")
+
+
+COMPARISONS = {
+    "comparison.csv": (None, comparison_fields("路段或车道", "观测车辆数(辆)", METRICS[3:7])),
+    "travel_time_comparison.csv": ("travel_times.csv", comparison_fields("路线", "完程车辆数(辆)", TRAVEL_METRICS)),
+    "edge_travel_time_comparison.csv": (
+        "edge_travel_times.csv", comparison_fields("路段", "完整通过车辆数(辆)", [EDGE_TIME])),
+}
 
 
 def number(value, row, name):
@@ -44,22 +63,19 @@ def number(value, row, name):
 def read_batches(path):
     book = load_workbook(path, read_only=True)
     try:
-        rows = book.worksheets[0].iter_rows(max_col=3, values_only=True)
+        rows = book.worksheets[0].iter_rows(max_col=2, values_only=True)
         header = next(rows, ())
-        if header[:2] != HEADERS[:2] or header[2] not in (None, HEADERS[2]):
+        if header != HEADERS:
             raise ValueError(f"请检查输入表首行，列名应为 {'、'.join(HEADERS)}")
         batches = []
-        for row, (car, bus, seed) in enumerate(rows, 2):
-            if car is None and bus is None and seed is None:
+        for row, (car, bus) in enumerate(rows, 2):
+            if car is None and bus is None:
                 continue
             car = number(car, row, "社会车总流量")
             bus = number(bus, row, "公交车流量")
-            seed = number(42 if seed is None else seed, row, "随机种子")
-            if not seed.is_integer() or seed > 2147483647:
-                raise ValueError(f"第 {row} 行随机种子应为 0 至 2147483647 的整数")
             if bus > 3600000 or car > 7200000:
                 raise ValueError(f"第 {row} 行的平均车头时距短于 SUMO 的 1 毫秒时间精度")
-            batches.append((row, car, bus, int(seed)))
+            batches.append((row, car, bus))
         if not batches:
             raise ValueError("请在 flow_batches.xlsx 第 2 行起填写两项流量")
         return batches
@@ -77,19 +93,54 @@ def find_sumo():
     raise FileNotFoundError("未找到 SUMO，请设置 SUMO_HOME 或将 sumo 加入 PATH")
 
 
-def compare(results):
+def mean_table(tables, key_size):
+    """按位置和车型对齐，每个种子权重相同。缺测不补零，也不缩小分母。"""
+    indexed = [{row[:key_size]: row[key_size:] for row in table} for table in tables]
+    keys = indexed[0].keys()
+    if any(m.keys() != keys or len(m) != len(t) for m, t in zip(indexed, tables)):
+        raise ValueError("不同种子的统计记录缺失或重复")
+    result = []
+    for key in keys:
+        rows = [m[key] for m in indexed]
+        means = [None if None in col else round(fmean(col), 6) for col in zip(*rows)]
+        if key_size == 2:  # 路段、车道和全程表的第一项数值是车辆数
+            means.append(sum(row[0] > 0 for row in rows))
+        result.append((*key, *means))
+    return result
+
+
+def average_group(runs):
+    if runs.keys() != set(SEEDS):
+        raise ValueError("随机种子不完整，无法汇总")
+    results = {}
+    for label in SCENARIOS.values():
+        tables = zip(*(runs[seed][label] for seed in SEEDS))
+        results[label] = tuple(mean_table(rows, 1 if name == "demand.csv" else 2)
+                               for name, rows in zip(FILES, tables))
+    return results
+
+
+def compare(results, source=None):
     """按位置和车型配对。任一场景缺样本时，指标差值留空。"""
     def by_location(scenario):
-        edges, lanes, _ = results[SCENARIOS[scenario]]
-        return {row[:2]: row[2:] for row in edges + lanes}
+        tables = dict(zip(FILES, results[SCENARIOS[scenario]]))
+        rows = tables[source] if source else tables["edges.csv"] + tables["lanes.csv"]
+        return {row[:2]: row[2:] for row in rows}
 
+    metrics = slice(1, -1) if source else slice(2, 6)
     opened = by_location("open")
     for key, before in by_location("close").items():
         after = opened[key]
         values = [*key, before[0], after[0]]
-        for a, b in zip(before[2:6], after[2:6]):
+        for a, b in zip(before[metrics], after[metrics]):
             values.extend((a, b, None if a is None or b is None else round(b - a, 6)))
-        yield values
+        yield (*values, before[-1], after[-1])
+
+
+def write_tables(writers, batch, results):
+    for scenario, tables in results.items():
+        for name, rows in zip(FILES, tables):
+            writers[name].writerows((*batch, scenario, BEGIN, END, *row) for row in rows)
 
 
 def main():
@@ -97,24 +148,38 @@ def main():
     batches = read_batches(ROOT / "flow_batches.xlsx")
     output = ROOT / "results" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     output.mkdir(parents=True)
-    print(f"共 {len(batches)} 组，每组运行两个场景。输出目录 {output}", flush=True)
+    details = output / "by_seed"
+    details.mkdir()
+    print(f"共 {len(batches)} 组，每组 {len(SEEDS)} 个种子、{len(SCENARIOS)} 个场景，"
+          f"合计 {len(batches) * len(SEEDS) * len(SCENARIOS)} 次仿真。输出目录 {output}", flush=True)
     failed = 0
     with ExitStack() as stack:
-        writers, files = {}, []
-        for name, fields in {**FILES, "comparison.csv": COMPARISON}.items():
-            f = stack.enter_context((output / name).open("w", newline="", encoding="utf-8-sig"))
+        files = []
+
+        def open_csv(path, header):
+            f = stack.enter_context(path.open("w", newline="", encoding="utf-8-sig"))
             files.append(f)
-            writers[name] = csv.writer(f)
-            writers[name].writerow(fields)
+            writer = csv.writer(f)
+            writer.writerow(header)
+            return writer
+
+        summary, raw = {}, {}
+        for name, fields in FILES.items():
+            extra = () if name == "demand.csv" else ("有车种子数",)
+            summary[name] = open_csv(output / name, (*BATCH, "随机种子组", *fields, *extra))
+            raw[name] = open_csv(details / name, (*BATCH, "随机种子", *fields))
+        comparisons = {source: open_csv(output / name, (*BATCH, "随机种子组", *fields))
+                       for name, (source, fields) in COMPARISONS.items()}
 
         # 并行仿真，按 Excel 顺序写入。中断后取消尚未开始的批次。
         pool = ThreadPoolExecutor(max_workers=WORKERS)
         stack.callback(pool.shutdown, cancel_futures=True)
-        jobs = deque(pool.submit(run_pair, sumo, output, batch) for batch in batches)
+        jobs = deque(pool.submit(run_group, sumo, output, batch) for batch in batches)
         for index, batch in enumerate(batches, 1):
             progress = f"[{index}/{len(batches)}] Excel 第 {batch[0]} 行"
             try:
-                results = jobs.popleft().result()
+                runs = jobs.popleft().result()
+                results = average_group(runs)
             except Exception as exc:
                 failed += 1
                 message = f"{progress} 失败，{exc}"
@@ -122,13 +187,15 @@ def main():
                     print(message, file=log)
                 print(message, flush=True)
                 continue
-            for scenario, tables in results.items():
-                for name, rows in zip(FILES, tables):
-                    writers[name].writerows((*batch, scenario, BEGIN, END, *row) for row in rows)
-            writers["comparison.csv"].writerows((*batch, BEGIN, END, *r) for r in compare(results))
+            for seed, pair in runs.items():
+                write_tables(raw, (*batch, seed), pair)
+            write_tables(summary, (*batch, SEED_LABEL), results)
+            prefix = (*batch, SEED_LABEL, BEGIN, END)
+            for source, writer in comparisons.items():
+                writer.writerows((*prefix, *row) for row in compare(results, source))
             for f in files:
                 f.flush()
-            print(f"{progress} 完成，计划车辆一致", flush=True)
+            print(f"{progress} 完成，{len(SEEDS)} 个种子均已配对并汇总", flush=True)
     if failed:
         raise SystemExit(f"{failed} 组未通过，请检查 {output / 'errors.log'}")
     print(f"全部完成，结果保存在 {output}")
