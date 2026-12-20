@@ -16,7 +16,8 @@ from openpyxl import load_workbook
 from simulation import BEGIN, EDGES, END, ROOT, SCENARIOS, SEEDS, run_group
 
 WORKERS = min(4, os.cpu_count() or 1)
-HEADERS = ("社会车总流量（辆/h）", "公交车流量（辆/h）")
+HEADERS = ("社会车总流量（辆/h）", "公交车流量（辆/h）",
+           "小汽车平均载客人数（人/辆）", "公交车平均载客人数（人/辆）")
 BATCH = ("Excel行号", *HEADERS)
 SEED_LABEL = "、".join(map(str, SEEDS))
 WINDOW = ("采集开始(s)", "采集结束(s)")
@@ -26,12 +27,16 @@ METRICS = ("车型", "观测车辆数(辆)", "平均速度(m/s)", "平均速度(
 TRAVEL_METRICS = ("实际平均全程行驶时间(s)", *(f"{edge}平均行驶时间(s)" for edge in EDGES),
                   "路口内部平均行驶时间(s)")
 EDGE_TIME = "实际平均行驶时间(s)"
+PASSENGER_METRICS = ("总人均出行时间(s/人)", "社会车辆总人均出行时间(s/人)", "公交车人均出行时间(s/人)",
+                     "小汽车估算完程人数(人)", "公交车估算完程人数(人)",
+                     "全体乘客总出行时间(人·秒)", "社会车乘客总出行时间(人·秒)", "公交车乘客总出行时间(人·秒)")
 FILES = {
     "edges.csv": (*COMMON, "路段", *METRICS),
     "lanes.csv": (*COMMON, "车道", *METRICS),
     "demand.csv": (*COMMON, "车型", "计划发车数(辆)", "实际入网数(辆)", "结束时待入网数(辆)"),
     "travel_times.csv": (*COMMON, "路线", "车型", "完程车辆数(辆)", *TRAVEL_METRICS),
     "edge_travel_times.csv": (*COMMON, "路段", "车型", "完整通过车辆数(辆)", EDGE_TIME),
+    "passenger_times.csv": (*COMMON, "路线", "车型", "完程车辆数(辆)", *PASSENGER_METRICS),
 }
 
 
@@ -47,6 +52,8 @@ COMPARISONS = {
     "travel_time_comparison.csv": ("travel_times.csv", comparison_fields("路线", "完程车辆数(辆)", TRAVEL_METRICS)),
     "edge_travel_time_comparison.csv": (
         "edge_travel_times.csv", comparison_fields("路段", "完整通过车辆数(辆)", [EDGE_TIME])),
+    "passenger_time_comparison.csv": (
+        "passenger_times.csv", comparison_fields("路线", "完程车辆数(辆)", PASSENGER_METRICS)),
 }
 
 
@@ -63,21 +70,21 @@ def number(value, row, name):
 def read_batches(path):
     book = load_workbook(path, read_only=True)
     try:
-        rows = book.worksheets[0].iter_rows(max_col=2, values_only=True)
+        rows = book.worksheets[0].iter_rows(max_col=len(HEADERS), values_only=True)
         header = next(rows, ())
         if header != HEADERS:
             raise ValueError(f"请检查输入表首行，列名应为 {'、'.join(HEADERS)}")
         batches = []
-        for row, (car, bus) in enumerate(rows, 2):
-            if car is None and bus is None:
+        for row, values in enumerate(rows, 2):
+            if all(value is None for value in values):
                 continue
-            car = number(car, row, "社会车总流量")
-            bus = number(bus, row, "公交车流量")
+            car, bus, car_load, bus_load = (number(value, row, name)
+                                            for value, name in zip(values, HEADERS))
             if bus > 3600000 or car > 7200000:
                 raise ValueError(f"第 {row} 行的平均车头时距短于 SUMO 的 1 毫秒时间精度")
-            batches.append((row, car, bus))
+            batches.append((row, car, bus, car_load, bus_load))
         if not batches:
-            raise ValueError("请在 flow_batches.xlsx 第 2 行起填写两项流量")
+            raise ValueError("请在 flow_batches.xlsx 第 2 行起填写两类车的流量和平均载客人数")
         return batches
     finally:
         book.close()
@@ -91,6 +98,21 @@ def find_sumo():
     if home.is_file():
         return str(home.resolve())
     raise FileNotFoundError("未找到 SUMO，请设置 SUMO_HOME 或将 sumo 加入 PATH")
+
+
+def passenger_times(times, car_load, bus_load):
+    """同一场景和种子内，按两类车的实际完程车数和平均载客人数加权。"""
+    trips = {kind: (count, duration) for _, kind, count, duration, *_ in times}
+    cars, car_time = trips["CAR"]
+    buses, bus_time = trips["BUS"]
+    car_people, bus_people = cars * car_load, buses * bus_load
+    people = car_people + bus_people
+    car_total = car_time * car_people if car_people else 0
+    bus_total = bus_time * bus_people if bus_people else 0
+    total = car_total + bus_total
+    return [("→".join(EDGES), "ALL", cars + buses, total / people if people else None,
+             car_time if car_people else None, bus_time if bus_people else None, car_people, bus_people,
+             total, car_total, bus_total)]
 
 
 def mean_table(tables, key_size):
@@ -174,11 +196,15 @@ def main():
         # 并行仿真，按 Excel 顺序写入。中断后取消尚未开始的批次。
         pool = ThreadPoolExecutor(max_workers=WORKERS)
         stack.callback(pool.shutdown, cancel_futures=True)
-        jobs = deque(pool.submit(run_group, sumo, output, batch) for batch in batches)
+        jobs = deque(pool.submit(run_group, sumo, output, batch[:3]) for batch in batches)
         for index, batch in enumerate(batches, 1):
             progress = f"[{index}/{len(batches)}] Excel 第 {batch[0]} 行"
             try:
                 runs = jobs.popleft().result()
+                for pair in runs.values():
+                    for label, tables in pair.items():
+                        times = dict(zip(FILES, tables))["travel_times.csv"]
+                        pair[label] = (*tables, passenger_times(times, *batch[3:]))
                 results = average_group(runs)
             except Exception as exc:
                 failed += 1
