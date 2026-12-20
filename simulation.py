@@ -8,6 +8,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import borrowing
+
 ROOT = Path(__file__).resolve().parent
 BEGIN, END, SIM_END = 600, 4200, 6000
 MAX_SPEED = 13.89
@@ -121,7 +123,8 @@ def read_trips(path, snapshot):
                     and trip.get("vaporized", "") in ("", "false", "0")
                     and trip.get("departLane", "").startswith(EDGES[0] + "_")
                     and trip.get("arrivalLane", "").startswith(EDGES[-1] + "_")):
-                trips[vehicle] = Trip(kind, depart, arrival, factor)
+                trips[vehicle] = Trip(kind, depart, arrival, factor, trip.attrib["arrivalLane"],
+                                     float(trip.attrib["routeLength"]), float(trip.attrib["timeLoss"]))
 
     # 入口截流会从 SUMO 队列中移除待发车，最终的 tripinfo 不再包含它们。
     for item in ET.parse(snapshot).iter("vehicle"):
@@ -142,9 +145,16 @@ class Trip:
     depart: float
     arrival: float
     factor: float
+    arrival_lane: str
+    length: float
+    loss: float
     steps: int = 0
     sections: Counter = field(default_factory=Counter)
     lanes: dict = field(default_factory=dict)
+
+    def metrics(self):
+        duration = self.arrival - self.depart
+        return duration, self.loss, 3.6 * self.length / duration
 
 
 def read_samples(path, trips, network):
@@ -199,7 +209,7 @@ def complete_trips(path, trips):
         else:
             if (entry == trip.arrival and all(observed[edge] > 0 for edge in EDGES)
                     and observed == trip.sections):
-                yield trip
+                yield vehicle.attrib["id"], trip
 
 
 def summarize(trips, counts, limits):
@@ -259,33 +269,40 @@ def simulate(sumo, scenario, routes, seed):
     trips, fcd, exits = folder / TRIPS, folder / FCD, folder / EXITS
     try:
         with (folder / "sumo.log").open("wb") as log:
-            result = subprocess.run([sumo, "-c", config.name], cwd=folder,
-                                    stdout=log, stderr=subprocess.STDOUT)
-        if result.returncode:
-            raise RuntimeError(f"SUMO 运行失败，请查看 {folder / 'sumo.log'}")
+            cmd = [sumo, "-c", config.name]
+            blocked = {}
+            if scenario == "open":
+                blocked = borrowing.monitor_open(cmd, folder, log, BEGIN, END, SIM_END)
+            else:
+                result = subprocess.run(cmd, cwd=folder, stdout=log, stderr=subprocess.STDOUT)
+                if result.returncode:
+                    raise RuntimeError(f"SUMO 运行失败，请查看 {folder / 'sumo.log'}")
         # 原生汇总无法按实际发车时间筛选，只留作诊断。
         (folder / MEASURES).rename(folder / "measures.xml")
         plan, counts, candidates = read_trips(trips, folder / SNAPSHOT)
         limits = read_samples(fcd, candidates, network)
-        tables = summarize(complete_trips(exits, candidates), counts, limits)
+        valid = dict(complete_trips(exits, candidates))
+        tables = summarize(valid.values(), counts, limits)
     finally:
         trips.unlink(missing_ok=True)
         fcd.unlink(missing_ok=True)
         exits.unlink(missing_ok=True)
         (folder / SNAPSHOT).unlink(missing_ok=True)
-    return plan, tables
+    return plan, tables, valid, blocked
 
 
 def run_pair(sumo, routes, seed):
     """仅在同一种子内比对两个路网的计划车辆。"""
     reference = None
-    results = {}
+    results, trips = {}, {}
     for scenario, label in SCENARIOS.items():
-        plan, results[label] = simulate(sumo, scenario, routes, seed)
+        plan, results[label], trips[scenario], blocked = simulate(sumo, scenario, routes, seed)
+        if scenario == "open":
+            open_blocked = blocked
         if reference is not None and reference != plan:
             raise ValueError("两网的车辆编号、车型、计划发车时刻或速度因子不一致")
         reference = plan
-    return results
+    return results, borrowing.classify(trips["open"], trips["close"], open_blocked)
 
 
 def run_group(sumo, output, batch):
@@ -294,10 +311,10 @@ def run_group(sumo, output, batch):
     folder.mkdir()
     routes = folder / "demand.rou.xml"
     write_routes(routes, car, bus)
-    runs = {}
+    runs, cars = {}, {}
     for seed in SEEDS:
         try:
-            runs[seed] = run_pair(sumo, routes, seed)
+            runs[seed], cars[seed] = run_pair(sumo, routes, seed)
         except Exception as exc:
             raise RuntimeError(f"种子 {seed} 运行失败，{exc}") from exc
-    return runs
+    return runs, cars

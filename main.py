@@ -13,6 +13,7 @@ from statistics import fmean
 
 from openpyxl import load_workbook
 
+import borrowing
 from simulation import BEGIN, EDGES, END, ROOT, SCENARIOS, SEEDS, run_group
 
 WORKERS = min(4, os.cpu_count() or 1)
@@ -195,6 +196,9 @@ def main():
             writer.writerow(header)
             return writer
 
+        groups = open_csv(output / "car_borrowing.csv", (*BATCH, "随机种子组", *WINDOW, *borrowing.FIELDS))
+        seed_groups = open_csv(details / "car_borrowing.csv", (*BATCH, "随机种子", *WINDOW, *borrowing.FIELDS))
+        vehicles = open_csv(details / "car_borrowing_vehicles.csv", (*BATCH, "随机种子", *borrowing.VEHICLE_FIELDS))
         summary, raw = {}, {}
         for name, fields in FILES.items():
             extra = () if name == "demand.csv" else ("有车种子数",)
@@ -210,7 +214,7 @@ def main():
         for index, batch in enumerate(batches, 1):
             progress = f"[{index}/{len(batches)}] Excel 第 {batch[0]} 行"
             try:
-                runs = jobs.popleft().result()
+                runs, cars = jobs.popleft().result()
                 for pair in runs.values():
                     for label, tables in pair.items():
                         data = dict(zip(FILES, tables))
@@ -226,8 +230,12 @@ def main():
                 continue
             for seed, pair in runs.items():
                 write_tables(raw, (*batch, seed), pair)
+                seed_groups.writerows((*batch, seed, BEGIN, END, *row)
+                                      for row in borrowing.summary({seed: cars[seed]}))
+                vehicles.writerows((*batch, seed, *car.values()) for car in cars[seed])
             write_tables(summary, (*batch, SEED_LABEL), results)
             prefix = (*batch, SEED_LABEL, BEGIN, END)
+            groups.writerows((*prefix, *row) for row in borrowing.summary(cars))
             for source, writer in comparisons.items():
                 writer.writerows((*prefix, *row) for row in compare(results, source))
             for f in files:
