@@ -20,7 +20,7 @@ HEADERS = ("社会车总流量（辆/h）", "公交车流量（辆/h）",
            "小汽车平均载客人数（人/辆）", "公交车平均载客人数（人/辆）")
 BATCH = ("Excel行号", *HEADERS)
 SEED_LABEL = "、".join(map(str, SEEDS))
-WINDOW = ("采集开始(s)", "采集结束(s)")
+WINDOW = ("实际发车起点（含）(s)", "实际发车终点（不含）(s)")
 COMMON = ("公交道开放状态", *WINDOW)
 METRICS = ("车型", "观测车辆数(辆)", "平均速度(m/s)", "平均速度(km/h)", "车均在道时间(s)",
            "估算全长行驶时间(s)", "车均延误(s/辆)", "累计延误(s)")
@@ -33,10 +33,12 @@ PASSENGER_METRICS = ("总人均出行时间(s/人)", "社会车辆总人均出�
 FILES = {
     "edges.csv": (*COMMON, "路段", *METRICS),
     "lanes.csv": (*COMMON, "车道", *METRICS),
-    "demand.csv": (*COMMON, "车型", "计划发车数(辆)", "实际入网数(辆)", "结束时待入网数(辆)"),
+    "demand.csv": (*COMMON, "车型", "计划发车数(辆)", "实际入网数(辆)", "4200秒待入网数(辆)",
+                   "有效完程数(辆)", "其中清空阶段完程数(辆)", "未完程或轨迹异常数(辆)"),
     "travel_times.csv": (*COMMON, "路线", "车型", "完程车辆数(辆)", *TRAVEL_METRICS),
     "edge_travel_times.csv": (*COMMON, "路段", "车型", "完整通过车辆数(辆)", EDGE_TIME),
     "passenger_times.csv": (*COMMON, "路线", "车型", "完程车辆数(辆)", *PASSENGER_METRICS),
+    "edge_passenger_times.csv": (*COMMON, "路段", "车型", "完程车辆数(辆)", *PASSENGER_METRICS),
 }
 
 
@@ -54,6 +56,8 @@ COMPARISONS = {
         "edge_travel_times.csv", comparison_fields("路段", "完整通过车辆数(辆)", [EDGE_TIME])),
     "passenger_time_comparison.csv": (
         "passenger_times.csv", comparison_fields("路线", "完程车辆数(辆)", PASSENGER_METRICS)),
+    "edge_passenger_time_comparison.csv": (
+        "edge_passenger_times.csv", comparison_fields("路段", "完程车辆数(辆)", PASSENGER_METRICS)),
 }
 
 
@@ -101,18 +105,24 @@ def find_sumo():
 
 
 def passenger_times(times, car_load, bus_load):
-    """同一场景和种子内，按两类车的实际完程车数和平均载客人数加权。"""
-    trips = {kind: (count, duration) for _, kind, count, duration, *_ in times}
-    cars, car_time = trips["CAR"]
-    buses, bus_time = trips["BUS"]
-    car_people, bus_people = cars * car_load, buses * bus_load
-    people = car_people + bus_people
-    car_total = car_time * car_people if car_people else 0
-    bus_total = bus_time * bus_people if bus_people else 0
-    total = car_total + bus_total
-    return [("→".join(EDGES), "ALL", cars + buses, total / people if people else None,
-             car_time if car_people else None, bus_time if bus_people else None, car_people, bus_people,
-             total, car_total, bus_total)]
+    """按路线或路段分别计算。只用分车型记录，避免重复计入 ALL。"""
+    groups = {}
+    for location, kind, count, duration, *_ in times:
+        if kind != "ALL":
+            groups.setdefault(location, {})[kind] = (count, duration)
+    rows = []
+    for location, trips in groups.items():
+        cars, car_time = trips["CAR"]
+        buses, bus_time = trips["BUS"]
+        car_people, bus_people = cars * car_load, buses * bus_load
+        people = car_people + bus_people
+        car_total = car_time * car_people if car_people else 0
+        bus_total = bus_time * bus_people if bus_people else 0
+        total = car_total + bus_total
+        rows.append((location, "ALL", cars + buses, total / people if people else None,
+                     car_time if car_people else None, bus_time if bus_people else None,
+                     car_people, bus_people, total, car_total, bus_total))
+    return rows
 
 
 def mean_table(tables, key_size):
@@ -203,8 +213,9 @@ def main():
                 runs = jobs.popleft().result()
                 for pair in runs.values():
                     for label, tables in pair.items():
-                        times = dict(zip(FILES, tables))["travel_times.csv"]
-                        pair[label] = (*tables, passenger_times(times, *batch[3:]))
+                        data = dict(zip(FILES, tables))
+                        pair[label] = (*tables, passenger_times(data["travel_times.csv"], *batch[3:]),
+                                       passenger_times(data["edge_travel_times.csv"], *batch[3:]))
                 results = average_group(runs)
             except Exception as exc:
                 failed += 1

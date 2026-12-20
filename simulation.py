@@ -5,17 +5,19 @@ import os
 import subprocess
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
-from statistics import fmean
 
 ROOT = Path(__file__).resolve().parent
-BEGIN, END = 600, 4200
+BEGIN, END, SIM_END = 600, 4200, 6000
+MAX_SPEED = 13.89
 SEEDS = (101, 102, 103, 104, 105)
 EDGES = ("E0", "E1", "E2")
 SCENARIOS = {"close": "不开放", "open": "开放"}
 TYPES = ("CAR", "BUS")
 TRIPS, FCD, MEASURES = "trips.xml", "samples.csv", "run.measures.xml"
 EXITS = "edge_exits.xml"
+SNAPSHOT = "cutoff.xml"
 
 
 def write_xml(path, root):
@@ -28,13 +30,13 @@ def write_routes(path, car, bus):
     ET.SubElement(
         root, "vType", id="CAR", vClass="passenger", color="245,155,35",
         carFollowModel="Krauss", tau="1.2", sigma="0.5", accel="2.6", decel="4.5",
-        speedDev="0.1", guiShape="passenger", length="5", minGap="2.5", maxSpeed="13.89",
+        speedDev="0.1", guiShape="passenger", length="5", minGap="2.5", maxSpeed=str(MAX_SPEED),
         laneChangeModel="LC2013", lcKeepRight="0", lcContRight="0", lcSpeedGain="1",
     )
     ET.SubElement(
         root, "vType", id="BUS", vClass="bus", color="0,160,85",
         carFollowModel="IDM", guiShape="bus", length="12", minGap="2.5", tau="1.5",
-        accel="1.2", decel="3.0", maxSpeed="13.89", speedDev="0",
+        accel="1.2", decel="3.0", maxSpeed=str(MAX_SPEED), speedDev="0",
     )
     ET.SubElement(root, "route", id="main", edges=" ".join(EDGES))
     common = dict(route="main", begin="0", end=str(END), departSpeed="max")
@@ -51,8 +53,10 @@ def write_routes(path, car, bus):
 
 def write_detectors(folder):
     root = ET.Element("additional")
-    common = dict(file=MEASURES, begin=str(BEGIN), end=str(END),
-                  period=str(END - BEGIN), edges=" ".join(EDGES), excludeEmpty="false")
+    # flow 的 end 只限制发车计划。截住仍在入口排队的车，已在 E0 的车继续行驶。
+    ET.SubElement(root, "vaporizer", id=EDGES[0], begin=str(END), end=str(SIM_END))
+    common = dict(file=MEASURES, begin=str(BEGIN), end=str(SIM_END),
+                  period=str(SIM_END - BEGIN), edges=" ".join(EDGES), excludeEmpty="false")
     ET.SubElement(root, "edgeData", id="ALL", **common)
     for kind in TYPES:
         ET.SubElement(root, "laneData", id=kind, vTypes=kind, **common)
@@ -76,7 +80,10 @@ def write_sumocfg(folder, network, routes, seed):
     section("output", {
         "precision": 6,
         "fcd-output": FCD,
-        "fcd-output.attributes": "id,type,lane",
+        "fcd-output.attributes": "id,type,speed,lane",
+        "save-state.times": END,
+        "save-state.files": SNAPSHOT,
+        "save-state.precision": 6,
         "tripinfo-output": TRIPS,
         "tripinfo-output.write-unfinished": "true",
         "tripinfo-output.write-undeparted": "true",
@@ -85,7 +92,7 @@ def write_sumocfg(folder, network, routes, seed):
         "vehroute-output.internal": "true",
         "vehroute-output.write-unfinished": "true",
     })
-    section("time", {"begin": 0, "end": END, "step-length": 1})
+    section("time", {"begin": 0, "end": SIM_END, "step-length": 1})
     section("report", {"no-step-log": "true"})
     section("fcd_device", {"device.fcd.begin": BEGIN})
     section("random_number", {"seed": seed})
@@ -94,126 +101,153 @@ def write_sumocfg(folder, network, routes, seed):
     return config
 
 
-def read_trips(path):
-    """用全程记录核对发车计划，仅选取在采集窗口内正常完成的行程。"""
-    plan = {}
+def read_trips(path, snapshot):
+    """按实际入网时刻选车，排队到截流时尚未入网的车只用于需求核对。"""
+    plan, trips = {}, {}
     counts = Counter()
-    completed = {kind: {} for kind in TYPES}
     for trip in ET.parse(path).iter("tripinfo"):
-        kind, depart = trip.attrib["vType"], float(trip.attrib["depart"])
-        # 未入网车辆的 depart=-1，SUMO 将发车延迟累计至仿真结束。
-        intended = round((END if depart < 0 else depart) - float(trip.attrib["departDelay"]), 3)
-        plan[trip.attrib["id"]] = (kind, intended, trip.attrib["speedFactor"])
-        if BEGIN <= intended < END:
-            counts[kind, "planned"] += 1
+        vehicle, kind = trip.attrib["id"], trip.attrib["vType"]
+        depart, arrival = float(trip.attrib["depart"]), float(trip.attrib["arrival"])
+        if depart >= END:
+            raise ValueError(f"{vehicle} 在清空阶段入网，请检查 E0 截流配置")
+        if depart < 0:
+            continue
+        intended = round(depart - float(trip.attrib["departDelay"]), 3)
+        factor = float(trip.attrib["speedFactor"])
+        plan[vehicle] = (kind, intended, factor)
         if BEGIN <= depart < END:
             counts[kind, "actual"] += 1
-            arrival = float(trip.attrib["arrival"])
-            if (depart < arrival < END and trip.get("vaporized", "") in ("", "false", "0")
+            if (depart < arrival <= SIM_END and arrival - depart == float(trip.attrib["duration"])
+                    and trip.get("vaporized", "") in ("", "false", "0")
                     and trip.get("departLane", "").startswith(EDGES[0] + "_")
                     and trip.get("arrivalLane", "").startswith(EDGES[-1] + "_")):
-                completed[kind][trip.attrib["id"]] = float(trip.attrib["duration"])
-        if depart < 0:
+                trips[vehicle] = Trip(kind, depart, arrival, factor)
+
+    # 入口截流会从 SUMO 队列中移除待发车，最终的 tripinfo 不再包含它们。
+    for item in ET.parse(snapshot).iter("vehicle"):
+        vehicle = item.attrib["id"]
+        if vehicle not in plan:
+            kind = item.attrib["type"]
+            plan[vehicle] = (kind, float(item.attrib["depart"]), float(item.attrib["speedFactor"]))
             counts[kind, "waiting"] += 1
-    rows = [(kind, counts[kind, "planned"], counts[kind, "actual"], counts[kind, "waiting"])
-            for kind in TYPES]
-    return plan, rows, completed
+    for kind, intended, _ in plan.values():
+        if BEGIN <= intended < END:
+            counts[kind, "planned"] += 1
+    return plan, counts, trips
 
 
-def travel_times(completed, sections):
-    """同一批完程车辆的实际全程、各路段及内部连接平均用时，单位为秒。"""
-    rows = []
-    for kind in TYPES:
-        count = 0
-        total = 0.0
-        seconds = Counter()
-        for vehicle, duration in completed[kind].items():
-            observed = sections[vehicle]
-            # 1 s 步长下，缺段或采样断开的行程（如传送）不参与平均。
-            if not all(observed[edge] for edge in EDGES) or sum(observed.values()) != duration:
+@dataclass
+class Trip:
+    kind: str
+    depart: float
+    arrival: float
+    factor: float
+    steps: int = 0
+    sections: Counter = field(default_factory=Counter)
+    lanes: dict = field(default_factory=dict)
+
+
+def read_samples(path, trips, network):
+    """逐车保留车头在各车道的在道秒数、速度之和与时间损失，待全程核验后汇总。"""
+    limits = {lane.attrib["id"]: (float(lane.attrib["length"]), float(lane.attrib["speed"]))
+              for edge in ET.parse(network).iter("edge") if edge.get("id") in EDGES
+              for lane in edge.findall("lane")}
+    with path.open(encoding="utf-8", newline="") as f:
+        records = csv.reader(f, delimiter=";")
+        next(records, None)
+        for time, vehicle, kind, speed, lane in records:
+            trip = trips.get(vehicle)
+            if trip is None:
                 continue
-            count += 1
-            total += duration
-            seconds.update(observed)
-        values = (total, *(seconds[edge] for edge in EDGES), seconds["internal"])
-        rows.append(("→".join(EDGES), kind, count, *(v / count if count else None for v in values)))
-    return rows
+            if kind != trip.kind or float(time) != trip.depart + trip.steps:
+                del trips[vehicle]  # 轨迹断开或重复，整车剔除
+                continue
+            trip.steps += 1
+            if lane.startswith(":"):
+                trip.sections["internal"] += 1
+                continue
+            edge = lane.rsplit("_", 1)[0]
+            trip.sections[edge] += 1
+            speed = float(speed)
+            desired = min(MAX_SPEED, limits[lane][1] * trip.factor)
+            sample = trip.lanes.setdefault(lane, [0, 0.0, 0.0])
+            sample[0] += 1
+            sample[1] += speed
+            sample[2] += max(0, 1 - speed / desired)
+    return limits
 
 
-def read_edge_times(path, sections):
-    """每段单独筛选在采集窗口内进入且正常驶出的车辆，无需完成整条路线。"""
-    samples = defaultdict(list)
+def complete_trips(path, trips):
+    """逐段对照实际离开时刻和轨迹，确保所有指标使用同一批完整车辆。"""
     for vehicle in ET.parse(path).iter("vehicle"):
-        entry = float(vehicle.attrib["depart"])
-        kind = vehicle.attrib["type"]
-        observed = sections[vehicle.attrib["id"]]
+        trip = trips.get(vehicle.attrib["id"])
+        if trip is None or trip.steps != trip.arrival - trip.depart:
+            continue
         route = vehicle.find("route")
         edges = route.attrib["edges"].split()
         exits = route.attrib["exitTimes"].split()
         if len(edges) != len(exits):
             raise ValueError(f"{vehicle.attrib['id']} 的路段与离开时刻数量不一致")
+        entry = trip.depart
+        observed = Counter()
         for edge, value in zip(edges, exits):
             leave = float(value)
-            if leave < 0:  # 当前路段尚未驶出，已走完的前序路段仍计入
+            if leave < entry:
                 break
-            elapsed = leave - entry
-            if edge in EDGES and BEGIN <= entry < leave < END and observed[edge] == elapsed:
-                samples[edge, kind].append(elapsed)
-                samples[edge, "ALL"].append(elapsed)
-            # 即使是路口内部连接，也用其离开时刻作为下一段的进入时刻。
+            observed["internal" if edge.startswith(":") else edge] += leave - entry
             entry = leave
+        else:
+            if (entry == trip.arrival and all(observed[edge] > 0 for edge in EDGES)
+                    and observed == trip.sections):
+                yield trip
 
-    rows = []
+
+def summarize(trips, counts, limits):
+    """全程、分段、车道和乘客统计都从核验通过的完整行程产生。"""
+    totals = defaultdict(Counter)
+    samples = defaultdict(lambda: [0, 0, 0.0, 0.0])
+    for trip in trips:
+        kind = trip.kind
+        counts[kind, "complete"] += 1
+        if trip.arrival >= END:
+            counts[kind, "clearance"] += 1
+        totals[kind].update(trip.sections)
+        totals["ALL"].update(trip.sections)
+        for edge in EDGES:
+            samples[edge, "ALL"][0] += 1
+        for lane, (seconds, speeds, loss) in trip.lanes.items():
+            edge = lane.rsplit("_", 1)[0]
+            samples[lane, kind][0] += 1
+            for key in ((edge, "ALL"), (lane, kind)):
+                data = samples[key]
+                data[1] += seconds
+                data[2] += speeds
+                data[3] += loss
+
+    def measures(location, kind, length):
+        n, seconds, speeds, loss = samples[location, kind]
+        if not n:
+            return (location, kind, 0, *(None,) * 6)
+        speed = speeds / seconds
+        return (location, kind, n, speed, speed * 3.6, seconds / n,
+                length / speed if speed else None, loss / n, loss)
+
+    edges = [measures(edge, "ALL", limits[edge + "_0"][0]) for edge in EDGES]
+    lanes = [measures(lane, kind, length) for kind in TYPES for lane, (length, _) in limits.items()]
+    demand, times, edge_times = [], [], []
+    for kind in TYPES:
+        n = counts[kind, "complete"]
+        actual = counts[kind, "actual"]
+        demand.append((kind, counts[kind, "planned"], actual, counts[kind, "waiting"],
+                       n, counts[kind, "clearance"], actual - n))
+        seconds = totals[kind]
+        values = (sum(seconds.values()), *(seconds[edge] for edge in EDGES), seconds["internal"])
+        times.append(("→".join(EDGES), kind, n, *(v / n if n else None for v in values)))
     for edge in EDGES:
         for kind in ("ALL", *TYPES):
-            times = samples[edge, kind]
-            rows.append((edge, kind, len(times), fmean(times) if times else None))
-    return rows
-
-
-def read_samples(path):
-    """按 1 秒步长累计实际在道时间，同一车辆反复换入同一车道只计一辆。"""
-    vehicles = defaultdict(set)
-    seconds = Counter()
-    sections = defaultdict(Counter)
-    with path.open(encoding="utf-8", newline="") as f:
-        records = csv.reader(f, delimiter=";")
-        next(records, None)
-        for time, vehicle, kind, lane in records:
-            if not BEGIN <= float(time) < END:
-                continue
-            edge = lane.rsplit("_", 1)[0]
-            sections[vehicle]["internal" if edge.startswith(":") else edge] += 1
-            if edge not in EDGES:
-                continue
-            for key in ((edge, "ALL"), (lane, kind)):
-                vehicles[key].add(vehicle)
-                seconds[key] += 1
-    return (vehicles, seconds), sections
-
-
-def read_measures(path, samples):
-    vehicles, seconds = samples
-    edges, lanes = [], []
-    for interval in ET.parse(path).iter("interval"):
-        if (float(interval.attrib["begin"]), float(interval.attrib["end"])) != (BEGIN, END):
-            raise ValueError(f"{path} 的统计时段有误")
-        kind = interval.attrib["id"]
-        tag, rows = ("edge", edges) if kind == "ALL" else ("lane", lanes)
-        for item in interval.iter(tag):
-            key = (item.attrib["id"], kind)
-            n = len(vehicles[key])
-            values = (None,) * 6
-            if n:
-                speed = float(item.attrib["speed"])
-                loss = float(item.attrib["timeLoss"])
-                travel = item.get("traveltime")
-                values = (speed, speed * 3.6, seconds[key] / n,
-                          float(travel) if travel else None, loss / n, loss)
-            rows.append((*key, n, *values))
-    if len(edges) != len(EDGES) or len(lanes) != len(EDGES) * 3 * len(TYPES):
-        raise ValueError(f"{path} 的路段或车道记录不完整")
-    return edges, lanes
+            n = samples[edge, "ALL"][0] if kind == "ALL" else counts[kind, "complete"]
+            edge_times.append((edge, kind, n, totals[kind][edge] / n if n else None))
+    return edges, lanes, demand, times, edge_times
 
 
 def simulate(sumo, scenario, routes, seed):
@@ -229,18 +263,17 @@ def simulate(sumo, scenario, routes, seed):
                                     stdout=log, stderr=subprocess.STDOUT)
         if result.returncode:
             raise RuntimeError(f"SUMO 运行失败，请查看 {folder / 'sumo.log'}")
-        # 归档批跑结果，避免日后用 GUI 重跑时覆盖。
-        measures = (folder / MEASURES).rename(folder / "measures.xml")
-        plan, demand, completed = read_trips(trips)
-        samples, sections = read_samples(fcd)
-        times = travel_times(completed, sections)
-        edge_times = read_edge_times(exits, sections)
-        edges, lanes = read_measures(measures, samples)
+        # 原生汇总无法按实际发车时间筛选，只留作诊断。
+        (folder / MEASURES).rename(folder / "measures.xml")
+        plan, counts, candidates = read_trips(trips, folder / SNAPSHOT)
+        limits = read_samples(fcd, candidates, network)
+        tables = summarize(complete_trips(exits, candidates), counts, limits)
     finally:
         trips.unlink(missing_ok=True)
         fcd.unlink(missing_ok=True)
         exits.unlink(missing_ok=True)
-    return plan, (edges, lanes, demand, times, edge_times)
+        (folder / SNAPSHOT).unlink(missing_ok=True)
+    return plan, tables
 
 
 def run_pair(sumo, routes, seed):
