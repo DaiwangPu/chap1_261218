@@ -12,7 +12,7 @@ import borrowing
 
 ROOT = Path(__file__).resolve().parent
 BEGIN, END, SIM_END = 600, 4200, 6000
-MAX_SPEED = 13.89
+MAX_SPEED = {"CAR": 60 / 3.6, "BUS": 50 / 3.6}  # m/s
 SEEDS = (101, 102, 103, 104, 105)
 EDGES = ("E0", "E1", "E2")
 SCENARIOS = {"close": "不开放", "open": "开放"}
@@ -32,13 +32,17 @@ def write_routes(path, car, bus):
     ET.SubElement(
         root, "vType", id="CAR", vClass="passenger", color="245,155,35",
         carFollowModel="Krauss", tau="1.2", sigma="0.5", accel="2.6", decel="4.5",
-        speedDev="0.1", guiShape="passenger", length="5", minGap="2.5", maxSpeed=str(MAX_SPEED),
+        guiShape="passenger", length="5", minGap="2.5",
+        maxSpeed=str(MAX_SPEED["CAR"]), speedFactor="1.0", speedDev="0.1",
         laneChangeModel="LC2013", lcKeepRight="0", lcContRight="0", lcSpeedGain="1",
+        lcSpeedGainRight="1",
     )
     ET.SubElement(
         root, "vType", id="BUS", vClass="bus", color="0,160,85",
         carFollowModel="IDM", guiShape="bus", length="12", minGap="2.5", tau="1.5",
-        accel="1.2", decel="3.0", maxSpeed=str(MAX_SPEED), speedDev="0",
+        accel="1.2", decel="3.0",
+        maxSpeed=str(MAX_SPEED["BUS"]), speedFactor="0.8", speedDev="0",
+        lcSpeedGainRight="1",
     )
     ET.SubElement(root, "route", id="main", edges=" ".join(EDGES))
     common = dict(route="main", begin="0", end=str(END), departSpeed="max")
@@ -179,7 +183,7 @@ def read_samples(path, trips, network):
             edge = lane.rsplit("_", 1)[0]
             trip.sections[edge] += 1
             speed = float(speed)
-            desired = min(MAX_SPEED, limits[lane][1] * trip.factor)
+            desired = min(MAX_SPEED[kind], limits[lane][1] * trip.factor)
             sample = trip.lanes.setdefault(lane, [0, 0.0, 0.0])
             sample[0] += 1
             sample[1] += speed
