@@ -38,14 +38,14 @@
     <location netOffset="0.00,0.00" convBoundary="0.00,0.00,1100.00,0.00" origBoundary="-10000000000.00,-10000000000.00,10000000000.00,10000000000.00" projParameter="!"/>
 
     <edge id=":J1_0" function="internal">
-        <lane id=":J1_0_0" index="0" speed="13.89" length="0.10" shape="900.00,-8.00 900.00,-8.00"/>
-        <lane id=":J1_0_1" index="1" speed="13.89" length="0.10" shape="900.00,-4.80 900.00,-4.80"/>
-        <lane id=":J1_0_2" index="2" speed="13.89" length="0.10" shape="900.00,-1.60 900.00,-1.60"/>
+        <lane id=":J1_0_0" index="0" speed="13.89" length="0.10" shape="900.00,-8.00 900.00,-8.00" changeLeft="truck"/>
+        <lane id=":J1_0_1" index="1" speed="13.89" length="0.10" shape="900.00,-4.80 900.00,-4.80" changeLeft="truck" changeRight="truck"/>
+        <lane id=":J1_0_2" index="2" speed="13.89" length="0.10" shape="900.00,-1.60 900.00,-1.60" changeRight="truck"/>
     </edge>
     <edge id=":J2_0" function="internal">
-        <lane id=":J2_0_0" index="0" speed="13.89" length="0.10" shape="1000.00,-8.00 1000.00,-8.00"/>
-        <lane id=":J2_0_1" index="1" speed="13.89" length="0.10" shape="1000.00,-4.80 1000.00,-4.80"/>
-        <lane id=":J2_0_2" index="2" speed="13.89" length="0.10" shape="1000.00,-1.60 1000.00,-1.60"/>
+        <lane id=":J2_0_0" index="0" speed="13.89" length="0.10" shape="1000.00,-8.00 1000.00,-8.00" changeLeft="truck"/>
+        <lane id=":J2_0_1" index="1" speed="13.89" length="0.10" shape="1000.00,-4.80 1000.00,-4.80" changeLeft="truck" changeRight="truck"/>
+        <lane id=":J2_0_2" index="2" speed="13.89" length="0.10" shape="1000.00,-1.60 1000.00,-1.60" changeRight="truck"/>
     </edge>
 
     <edge id="E0" from="J0" to="J1" priority="-1">
