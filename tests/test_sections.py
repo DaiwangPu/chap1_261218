@@ -1,6 +1,7 @@
 """路段时间、速度、乘客加权和对比表的统计口径。"""
 
 import unittest
+import xml.etree.ElementTree as ET
 from collections import Counter
 from io import StringIO
 from pathlib import Path
@@ -8,9 +9,10 @@ from tempfile import TemporaryDirectory
 
 from openpyxl import load_workbook
 
-from main import BORROWING_COLUMNS, COLUMNS, across_seeds, compare, save_report
-from simulation import (LANES, ROOT, SEEDS, SECTIONS, Trip, borrowing_counts, complete_trips,
-                        measures, read_samples, summarize)
+from main import BORROWING_COLUMNS, COLUMNS, QUEUE_COLUMNS, across_seeds, compare, save_report
+from simulation import (LANES, QUEUES, QUEUE_LANES, ROOT, SEEDS, SECTIONS, SIGNALS, Trip,
+                        borrowing_counts, complete_cycles, complete_trips, measures, read_queues,
+                        read_samples, summarize, write_sumocfg)
 
 NETWORK = ROOT / "3lanes_open" / "sumo_files" / "net.net.xml"
 
@@ -25,6 +27,21 @@ def example():
     trips = [sample_trip("CAR", 60, 25, 12), sample_trip("CAR", 80, 5, 9),
              sample_trip("BUS", 90, 20, 8)]
     return summarize(trips, {"CAR": 1.5, "BUS": 30})
+
+
+def signal_records(first, last, period, offset=0):
+    states = "".join(f'<tlsState time="{t}.00" id="J2" programID="0" '
+                     f'phase="{int((t - offset) % period >= 2)}"/>'
+                     for t in range(first, last + 1))
+    return StringIO(f"<tlsStates>{states}</tlsStates>")
+
+
+def queue_records(samples):
+    data = "".join(f'<data timestep="{t}"><lanes>'
+                   f'<lane id="E0_0" queueing_length="{a}"/>'
+                   f'<lane id="E1_0" queueing_length="{b}"/></lanes></data>'
+                   for t, (a, b) in enumerate(samples, 600))
+    return StringIO(f"<queue-export>{data}</queue-export>")
 
 
 class SectionTest(unittest.TestCase):
@@ -163,6 +180,85 @@ class SectionTest(unittest.TestCase):
         self.assertEqual(borrowing_counts(trips.values()), (3, 2, 1, 3, 2))
         self.assertEqual(borrowing_counts([trips["bus"]]), (0, 0, 0, 0, 0))
 
+    def test_queue_config(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            config = write_sumocfg(folder, folder / "net.xml", folder / "demand.rou.xml", 101)
+            output = ET.parse(config).find("output")
+            self.assertEqual(output.find("queue-output").get("value"), QUEUES)
+            self.assertEqual(output.find("queue-output.period").get("value"), "1")
+            additional = ET.parse(config).find("input/additional-files").get("value")
+            root = ET.parse(folder / additional)
+            self.assertEqual(root.find("timedEvent").attrib,
+                             {"type": "SaveTLSStates", "source": "J2", "dest": SIGNALS})
+            self.assertEqual(root.find("vaporizer").get("begin"), "4200")
+
+    def test_complete_cycle_boundaries(self):
+        cycles = complete_cycles(signal_records(599, 4200, 60))
+        self.assertEqual(cycles, [(t, t + 60) for t in range(600, 4200, 60)])
+        self.assertEqual(complete_cycles(signal_records(599, 4200, 4000)), [])
+        with self.assertRaisesRegex(ValueError, "4200"):
+            complete_cycles(signal_records(599, 4199, 60))
+
+    def test_peaks_exclude_partial_cycles_and_combine_same_second(self):
+        cycles = complete_cycles(signal_records(599, 615, 5, -1), 600, 615)
+        self.assertEqual(cycles, [(604, 609), (609, 614)])
+        samples = [(0, 0)] * 15
+        samples[0], samples[-1] = (90, 0), (0, 99)
+        samples[4], samples[5], samples[9] = (10, 1), (0, 8), (4, 2)
+        stats = read_queues(queue_records(samples), 600, 615, cycles=cycles)
+        self.assertEqual(stats.cycle_count, 2)
+        self.assertEqual(stats.average["E0_0+E1_0"], 214 / 15)
+        self.assertEqual(stats.maximum["E0_0"], 10)
+        self.assertEqual(stats.maximum["E1_0"], 8)
+        self.assertEqual(stats.maximum["E0_0+E1_0"], 11)
+        self.assertEqual(stats.mean_peak["E0_0+E1_0"], 8.5)
+        self.assertEqual(stats.p95["E0_0+E1_0"], 11)
+        for metric in (stats.mean_peak, stats.maximum, stats.p95):
+            self.assertEqual(metric["E0_2+E1_2"], 0)
+
+    def test_cycle_peak_nearest_rank(self):
+        cycles = complete_cycles(signal_records(599, 680, 4), 600, 680)
+        samples = [(t // 4 + 1, 0) if t % 4 == 3 else (0, 0) for t in range(80)]
+        stats = read_queues(queue_records(samples), 600, 680, cycles=cycles)
+        self.assertEqual(stats.mean_peak["E0_0"], 10.5)
+        self.assertEqual(stats.maximum["E0_0"], 20)
+        self.assertEqual(stats.p95["E0_0"], 19)
+
+    def test_queue_window_and_combined_lengths(self):
+        xml = StringIO("""<queue-export>
+            <data timestep="599"><lanes><lane id="E0_0" queueing_length="90"/></lanes></data>
+            <data timestep="600.00"><lanes>
+                <lane id="E0_0" queueing_length="12" queueing_length_experimental="55"/>
+                <lane id="E1_0" queueing_length="6"/>
+                <lane id="E0_1" queueing_length="3"/>
+                <lane id="E2_0" queueing_length="45"/>
+                <lane id=":J1_0_0" queueing_length="20"/>
+            </lanes></data>
+            <data timestep="601"><lanes/></data>
+            <data timestep="602"><lanes>
+                <lane id="E1_0" queueing_length="9"/>
+                <lane id="E1_2" queueing_length="1.5"/>
+            </lanes></data>
+            <data timestep="603"><lanes><lane id="E1_2" queueing_length="99"/></lanes></data>
+        </queue-export>""")
+        self.assertEqual(read_queues(xml, 600, 603).average, {
+            "E0_0": 4, "E0_1": 1, "E0_2": 0,
+            "E1_0": 5, "E1_1": 0, "E1_2": 0.5,
+            "E0_0+E1_0": 9, "E0_1+E1_1": 1, "E0_2+E1_2": 0.5,
+        })
+
+    def test_queue_empty_seconds_and_missing_records(self):
+        xml = StringIO('<queue-export><data timestep="600"><lanes/></data></queue-export>')
+        stats = read_queues(xml, 600, 601)
+        self.assertEqual(stats.average, dict.fromkeys(QUEUE_LANES, 0))
+        self.assertEqual(stats.cycle_count, 0)
+        for metric in (stats.mean_peak, stats.maximum, stats.p95):
+            self.assertEqual(metric, dict.fromkeys(QUEUE_LANES))
+        xml.seek(0)
+        with self.assertRaisesRegex(ValueError, "601"):
+            read_queues(xml, 600, 602)
+
     def test_workbook_and_comparison(self):
         closed = example()
         opened = summarize([sample_trip("CAR", 40, 5, 12)], {"CAR": 1.5})
@@ -170,12 +266,40 @@ class SectionTest(unittest.TestCase):
         rows = list(compare(runs))
         borrowing = {seed: (1, 0, 0, 0, 0) for seed in SEEDS}
         borrowing[101] = (1, 1, 1, 2, 1)
+        cycles = [(t, t + 2) for t in range(600, 640, 2)]
+        empty = [(0, 0)] * 40
+        zeros = read_queues(queue_records(empty), 600, 640, cycles=cycles)
+        queues = {s: {"close": zeros, "open": zeros} for s in SEEDS}
+        queues[101]["close"] = read_queues(queue_records([(400, 0)] + empty[1:]), 600, 640, cycles=cycles)
+        queues[102]["open"] = read_queues(queue_records([(0, 200)] + empty[1:]), 600, 640, cycles=cycles)
+        queues[105]["open"] = read_queues(queue_records(empty), 600, 640, cycles=[])
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "result.xlsx"
-            save_report(path, [((2, 100, 30, 1.5, 30), rows, borrowing)])
+            save_report(path, [((2, 100, 30, 1.5, 30), rows, borrowing, queues)])
             book = load_workbook(path, data_only=True)
             try:
-                self.assertEqual(book.sheetnames, [*SECTIONS, "开放借道", *LANES])
+                peaks = {"周期平均最大排队长度": 20, "最大排队长度": 400, "周期最大排队长度P95": 0}
+                self.assertEqual(book.sheetnames, [*SECTIONS, "开放借道", *LANES, "平均排队长度", *peaks])
+                for title, value in peaks.items():
+                    sheet = book[title]
+                    self.assertEqual(tuple(c.value for c in sheet[1]), (*QUEUE_COLUMNS, "完整周期数"))
+                    self.assertEqual([sheet[f"L{i}"].value for i in range(2, 8)],
+                                     [value / 5, None, None, value, 0, -value])
+                    self.assertEqual([sheet[f"O{i}"].value for i in range(2, 8)],
+                                     [20, 16, None, 20, 20, None])
+                    self.assertEqual(sheet["I10"].value, value / 2)
+                    self.assertEqual(sheet["O18"].value, 0)
+                    self.assertIsNone(sheet["F18"].value)
+                    self.assertIsNone(sheet["F19"].value)
+                queue = book["平均排队长度"]
+                self.assertEqual(tuple(c.value for c in queue[1]), QUEUE_COLUMNS)
+                self.assertEqual(queue.max_row, 19)
+                self.assertEqual(tuple(c.value for c in queue[4]),
+                                 (2, 100, 30, "均值", "开放减不开放", -2, 0, 0, 1, 0, 0, -1, 0, 0))
+                self.assertEqual([queue[f"L{i}"].value for i in range(2, 11)],
+                                 [2, 1, -1, 10, 0, -10, 0, 5, 5])
+                self.assertEqual(queue["D5"].value, 101)
+                self.assertEqual(queue["D19"].value, 105)
                 lane = book["开放借道"]
                 self.assertEqual(tuple(c.value for c in lane[1]), BORROWING_COLUMNS)
                 self.assertEqual(tuple(c.value for c in lane[2]),

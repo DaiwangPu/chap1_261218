@@ -6,7 +6,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import dataclass, field
-from math import fsum
+from math import ceil, fsum, isfinite
 from pathlib import Path
 from statistics import fmean, pvariance
 
@@ -22,7 +22,10 @@ LANES = (*(f"{edge}_{i}" for edge in EDGES for i in range(3)),
          *(f"E0_{i}+E1_{i}" for i in range(3)))
 SECTION_TYPES = {name: TYPES if name in SECTIONS or name.endswith("_0") else ("CAR",)
                  for name in (*SECTIONS, *LANES)}
+QUEUE_LANES = tuple(name for name in LANES if not name.startswith("E2_"))
 TRIPS, FCD = "trips.xml", "samples.csv"
+QUEUES = "queues.xml"
+SIGNALS = "tls_states.xml"
 EXITS = "edge_exits.xml"
 SNAPSHOT = "cutoff.xml"
 
@@ -62,15 +65,17 @@ def write_routes(path, car, bus):
     write_xml(path, root)
 
 
-def write_cutoff(folder):
+def write_additional(folder):
     # flow 的 end 只控制发车计划。截住入口排队车辆，已在 E0 的车继续行驶。
     root = ET.Element("additional")
     ET.SubElement(root, "vaporizer", id=EDGES[0], begin=str(END), end=str(SIM_END))
+    ET.SubElement(root, "timedEvent", type="SaveTLSStates", source="J2", dest=SIGNALS)
     write_xml(folder / "cutoff.add.xml", root)
 
 
 def write_sumocfg(folder, network, routes, seed):
     """保存批跑和 SUMO-GUI 共用的配置，输入路径相对于配置文件。"""
+    write_additional(folder)
     root = ET.Element("sumoConfiguration")
 
     def section(name, options):
@@ -81,12 +86,14 @@ def write_sumocfg(folder, network, routes, seed):
     section("input", {
         "net-file": Path(os.path.relpath(network, folder)).as_posix(),
         "route-files": Path(os.path.relpath(routes, folder)).as_posix(),
-        "additional-files": Path(os.path.relpath(routes.parent / "cutoff.add.xml", folder)).as_posix(),
+        "additional-files": "cutoff.add.xml",
     })
     section("output", {
         "precision": 6,
         "fcd-output": FCD,
         "fcd-output.attributes": "id,type,speed,lane",
+        "queue-output": QUEUES,
+        "queue-output.period": 1,
         "save-state.times": END,
         "save-state.files": SNAPSHOT,
         "save-state.precision": 6,
@@ -212,6 +219,79 @@ def complete_trips(path, trips):
                 yield trip
 
 
+def complete_cycles(path, begin=BEGIN, end=END):
+    """以 J2 连续两次进入相位 0 为界，只保留完全落在观测窗口内的周期。"""
+    cycles = []
+    start = previous_phase = previous_program = None
+    # 前一秒用于判断窗口起点是否恰好切相，终点只用于确认最后一个周期已结束。
+    first = expected = max(0, begin - 1)
+    for state in ET.parse(path).iter("tlsState"):
+        if state.attrib["id"] != "J2":
+            continue
+        time = float(state.attrib["time"])
+        if time < first or time > end:
+            continue
+        if time != expected:
+            raise ValueError(f"J2 信号记录不连续，期望第 {expected} 秒，实际为 {time} 秒")
+        phase, program = int(state.attrib["phase"]), state.attrib["programID"]
+        if program != previous_program:
+            start = None
+        elif phase == 0 and previous_phase != 0:
+            if start is not None:
+                cycles.append((start, expected))
+            start = expected
+        previous_phase, previous_program = phase, program
+        expected += 1
+    if expected != end + 1:
+        raise ValueError(f"J2 信号记录不完整，缺少第 {expected} 秒的数据")
+    return cycles
+
+
+@dataclass
+class QueueStats:
+    average: dict
+    cycle_count: int
+    mean_peak: dict = field(default_factory=dict)
+    maximum: dict = field(default_factory=dict)
+    p95: dict = field(default_factory=dict)
+
+
+def read_queues(path, begin=BEGIN, end=END, *, cycles=()):
+    """平均队长使用整个窗口，峰值指标只使用完整周期。SUMO 省略未排队的车道。"""
+    series = {name: [0.0] * (end - begin) for name in QUEUE_LANES if "+" not in name}
+    expected = begin
+    for _, data in ET.iterparse(path):
+        if data.tag != "data":
+            continue
+        time = float(data.attrib["timestep"])
+        if begin <= time < end:
+            if time != expected:
+                raise ValueError(f"排队记录不连续，期望第 {expected} 秒，实际为 {time} 秒")
+            for lane in data.iterfind("lanes/lane"):
+                name = lane.attrib["id"]
+                if name in series:
+                    length = float(lane.attrib["queueing_length"])
+                    if not isfinite(length) or length < 0:
+                        raise ValueError(f"{name} 在第 {time} 秒的排队长度无效")
+                    series[name][expected - begin] = length
+            expected += 1
+        data.clear()
+    if expected != end:
+        raise ValueError(f"排队记录不完整，缺少第 {expected} 秒的数据")
+    # 两段的峰值可能出现在不同秒，必须先逐秒合并。
+    for name in QUEUE_LANES:
+        if "+" in name:
+            left, right = name.split("+")
+            series[name] = [a + b for a, b in zip(series[left], series[right], strict=True)]
+    stats = QueueStats({name: fmean(values) for name, values in series.items()}, len(cycles))
+    for name, values in series.items():
+        peaks = sorted(max(values[start - begin:stop - begin]) for start, stop in cycles)
+        stats.mean_peak[name] = fmean(peaks) if peaks else None
+        stats.maximum[name] = peaks[-1] if peaks else None
+        stats.p95[name] = peaks[ceil(0.95 * len(peaks)) - 1] if peaks else None
+    return stats
+
+
 def borrowing_counts(trips):
     """每辆有效社会车只计一次借道和驶出，换入、换出按实际次数累加。"""
     cars = [trip for trip in trips if trip.kind == "CAR"]
@@ -268,9 +348,11 @@ def simulate(sumo, scenario, routes, seed, loads):
         stats = summarize(valid, loads)
         if stats["E0", "ALL"][0] != expected:
             raise ValueError(f"{SCENARIOS[scenario]}场景的完程车数与有效轨迹数不一致")
-        return plan, stats, borrowing_counts(valid) if scenario == "open" else None
+        counts = borrowing_counts(valid) if scenario == "open" else None
+        cycles = complete_cycles(folder / SIGNALS)
+        return plan, stats, counts, read_queues(folder / QUEUES, cycles=cycles)
     finally:
-        for name in (TRIPS, FCD, EXITS, SNAPSHOT):
+        for name in (TRIPS, FCD, EXITS, SNAPSHOT, QUEUES, SIGNALS):
             (folder / name).unlink(missing_ok=True)
 
 
@@ -280,15 +362,16 @@ def run_group(sumo, output, batch):
     folder.mkdir(parents=True)
     routes = folder / "demand.rou.xml"
     write_routes(routes, car, bus)
-    write_cutoff(folder)
     loads = {"CAR": car_load, "BUS": bus_load}
-    runs, borrowing = {}, {}
+    runs, borrowing, queues = {}, {}, {}
     for seed in SEEDS:
         try:
             reference = None
-            runs[seed] = {}
+            runs[seed], queues[seed] = {}, {}
             for scenario in SCENARIOS:
-                plan, runs[seed][scenario], counts = simulate(sumo, scenario, routes, seed, loads)
+                plan, stats, counts, lengths = simulate(sumo, scenario, routes, seed, loads)
+                runs[seed][scenario] = stats
+                queues[seed][scenario] = lengths
                 if scenario == "open":
                     borrowing[seed] = counts
                 if reference is not None and reference != plan:
@@ -296,4 +379,4 @@ def run_group(sumo, output, batch):
                 reference = plan
         except Exception as exc:
             raise RuntimeError(f"种子 {seed} 运行失败，{exc}") from exc
-    return runs, borrowing
+    return runs, borrowing, queues
