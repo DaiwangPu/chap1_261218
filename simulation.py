@@ -43,14 +43,14 @@ def write_routes(path, car, bus):
         guiShape="passenger", length="5", minGap="2.5",
         maxSpeed=str(MAX_SPEED["CAR"]), speedFactor="1.0", speedDev="0.1",
         laneChangeModel="LC2013", lcKeepRight="0", lcContRight="0", lcSpeedGain="1",
-        lcSpeedGainRight="1",
+        lcSpeedGainRight="1", lcCooperative="-1",
     )
     ET.SubElement(
         root, "vType", id="BUS", vClass="bus", color="0,160,85",
         carFollowModel="IDM", guiShape="bus", length="12", minGap="2.5", tau="1.5",
         accel="1.2", decel="3.0",
         maxSpeed=str(MAX_SPEED["BUS"]), speedFactor="0.8", speedDev="0",
-        lcSpeedGainRight="1",
+        lcCooperative="-1",
     )
     ET.SubElement(root, "route", id="main", edges=" ".join(EDGES))
     common = dict(route="main", begin="0", end=str(END), departSpeed="max")
